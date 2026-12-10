@@ -276,10 +276,159 @@ namespace nav {
 
     void NavigationFilter::ExtendedKalmanFilter()
     {
-       // TODO: Implement Extended Kalman Filter for navigation data fusion
+       // Added USE_GPS boolean to deliberately ignore the GPS
+        if (gpsValid_ && USE_GPS.data) {
+            if (measuresActive_.find("gps")->second) {
 
-       // Student guide: Implement the EKF algorithm here, using the sensor measurements to update the state estimate and covariance.
-       // Make sure to handle the prediction and update steps correctly, and publish the updated filterData_ at the end of the function.
+                if (isFirst_) {
+                    // Eigen::VectorXd initialState = Eigen::VectorXd::Zero(stateDim_);
+
+                    ctb::LatLong2LocalNED(ctb::LatLong(gpsData_.latitude, gpsData_.longitude), gpsData_.altitude, centroidLocation_, NED_gps_cartesian_);
+
+                    auto initialState = extendedKalmanFilter_->StateVector();
+                    initialState.segment(0, 2) << NED_gps_cartesian_.x(), NED_gps_cartesian_.y();
+                    extendedKalmanFilter_->Init(initialState);
+                    isFirst_ = false;
+                }
+
+                     // The filter use the cartesian coordinates
+                ctb::LatLong2LocalNED(ctb::LatLong(gpsData_.latitude, gpsData_.longitude), gpsData_.altitude, centroidLocation_, NED_gps_cartesian_);
+                gpsMeasurement_->MeasureVector() = Eigen::Vector2d { NED_gps_cartesian_.x(), NED_gps_cartesian_.y() };
+                extendedKalmanFilter_->AddMeasurement(gpsMeasurement_);
+            }
+        }
+
+        if (imuValid_) {
+            if (measuresActive_.find("gyro")->second) {
+                // Verify measurements are finite. IMU may publish INF/NaN for faulty axes.
+                double gx = imuData_.angular_velocity.x;
+                double gy = imuData_.angular_velocity.y;
+                double gz = imuData_.angular_velocity.z;
+
+                if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {
+                    RCLCPP_WARN(this->get_logger(), "IMU angular velocity contains non-finite values; skipping gyro measurement for EKF (gx=%f, gy=%f, gz=%f)", gx, gy, gz);
+                } else {
+                    // Optional: warn on all-zero measurements which might indicate a dead sensor
+                    if (gx == 0.0 && gy == 0.0 && gz == 0.0) {
+                        RCLCPP_WARN(this->get_logger(), "IMU angular velocity is zero on all axes, check the sensor and the topic");
+                    }
+                    gyroMeasurement_->MeasureVector() = Eigen::Vector3d { gx, gy, gz };
+                    extendedKalmanFilter_->AddMeasurement(gyroMeasurement_);
+                }
+            }
+            if (measuresActive_.find("accelerometer")->second) {
+                double ax = imuData_.linear_acceleration.x;
+                double ay = imuData_.linear_acceleration.y;
+                double az = imuData_.linear_acceleration.z;
+
+                //RCLCPP_INFO(this->get_logger(), "IMU linear acceleration values; (ax=%f, ay=%f, az=%f)", ax, ay, az);
+                if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)) {
+                    RCLCPP_WARN(this->get_logger(), "IMU linear acceleration contains non-finite values; skipping accelerometer measurement for EKF (ax=%f, ay=%f, az=%f)", ax, ay, az);
+                } else {
+                    if (ax == 0.0 && ay == 0.0 && az == 0.0) {
+                        RCLCPP_WARN(this->get_logger(), "IMU linear acceleration is zero on all axes, check the sensor and the topic");
+                    }
+                    accelerometerMeasurement_->MeasureVector() = Eigen::Vector3d { ax, ay, az };
+                    extendedKalmanFilter_->AddMeasurement(accelerometerMeasurement_);
+                }
+            }
+        }
+
+        if (compassValid_) {
+            if (measuresActive_.find("compass")->second) {
+                Eigen::Quaterniond poseQ(imuPose_.pose.orientation.w, imuPose_.pose.orientation.x, imuPose_.pose.orientation.y, imuPose_.pose.orientation.z);
+                rml::EulerRPY orientationRPY = rml::EulerRPY(poseQ);
+                compassMeasurement_->MeasureVector() = Eigen::Vector3d { orientationRPY.Roll(), orientationRPY.Pitch(), orientationRPY.Yaw() };
+                extendedKalmanFilter_->AddMeasurement(compassMeasurement_);
+            }
+        }
+
+        if (magnetometerValid_) {
+            if (measuresActive_.find("magnetometer")->second) {
+                // preprocessing: I compensate for the roll and the pitch and then I pretend to have a sensor that measures the yaw
+                magnetometerMeasurement_->MeasureVector() << -atan2(imuMagnetometer_.magnetic_field.y * cos(state_[3]) - imuMagnetometer_.magnetic_field.z * sin(state_[3]), imuMagnetometer_.magnetic_field.x * cos(state_[4]) + imuMagnetometer_.magnetic_field.z * cos(state_[3]) * sin(state_[4]) + imuMagnetometer_.magnetic_field.y * sin(state_[4]) * sin(state_[3]));
+                extendedKalmanFilter_->AddMeasurement(magnetometerMeasurement_);
+            }
+        }
+
+        if (leftRPMValid_) {
+            if (measuresActive_.find("rpm")->second) {
+                portRPMMeasurement_->MeasureVector() << llcThrustersData_.left.motor_speed;
+                extendedKalmanFilter_->AddMeasurement(portRPMMeasurement_);
+            }
+        }
+
+        if (rightRPMValid_) {
+            if (measuresActive_.find("rpm")->second) {
+                stbdRPMMeasurement_->MeasureVector() << llcThrustersData_.right.motor_speed;
+                extendedKalmanFilter_->AddMeasurement(stbdRPMMeasurement_);
+            }
+        }
+
+             //RCLCPP_INFO(this->get_logger(), "EFK measurement: left rpm %d - right rpm %d", leftRPMValid_, rightRPMValid_);
+
+             //Added a perfect com altitude meter to be coherent with the real data that recod 0.0 as altitude
+        if (measuresActive_.find("zMeter")->second) {
+            Eigen::Vector3d NED_p;
+            zMeterMeasurement_->MeasureVector() << 0.0;
+            extendedKalmanFilter_->AddMeasurement(zMeterMeasurement_);
+        }
+
+        //RCLCPP_INFO(this->get_logger(), "EFK measurement: imu %d - gps %d - magnetometer %d", imuValid_, gpsValid_, magnetometerValid_);
+
+             //Filter Update
+        fifo_h_p_.push(thrustersPercReference_.left_percentage);
+        fifo_h_s_.push(thrustersPercReference_.right_percentage);
+
+             //std::cerr << "GPS="<<gpsValid_<< " IMU="<<imuValid_ << " MAG="<<magnetometerValid_<< " LRPM="<<leftRPMValid_ << " RRPM="<<rightRPMValid_ << std::endl;
+             //extendedKalmanFilter_->Update(Eigen::Vector2d { thrustersFbk_.left_percentage, thrustersFbk_.right_percentage });
+        extendedKalmanFilter_->Update(Eigen::Vector2d { fifo_h_p_.front(), fifo_h_s_.front() });
+        fifo_h_p_.pop();
+        fifo_h_s_.pop();
+        //extendedKalmanFilter_->Update(Eigen::Vector2d { llcThrustersData_.left.motor_speed, llcThrustersData_.right.motor_speed });
+
+        state_ = extendedKalmanFilter_->StateVector();
+
+        ctb::LatLong map_p;
+        double altitude;
+
+        ctb::LocalNED2LatLong(Eigen::Vector3d { state_.x(), state_.y(), state_.z() }, centroidLocation_, map_p, altitude);
+
+
+        auto tNow = std::chrono::system_clock::now();
+        long now_nanosecs = (std::chrono::duration_cast<std::chrono::nanoseconds>(tNow.time_since_epoch())).count();
+        auto now_stamp_secs = static_cast<unsigned int>(now_nanosecs / static_cast<int>(1E9));
+        auto now_stamp_nanosecs = static_cast<unsigned int>(now_nanosecs % static_cast<int>(1E9));
+
+        filterData_.stamp.sec = now_stamp_secs;
+        filterData_.stamp.nanosec = now_stamp_nanosecs;
+
+        filterData_.inertialframe_linear_position.latitude = map_p.latitude;
+        filterData_.inertialframe_linear_position.longitude = map_p.longitude;
+        filterData_.inertialframe_linear_position.altitude = altitude;
+        filterData_.bodyframe_angular_position.roll = state_[3];
+        filterData_.bodyframe_angular_position.pitch = state_[4];
+        filterData_.bodyframe_angular_position.yaw = state_[5];
+        filterData_.bodyframe_linear_velocity[0] = state_[6];
+        filterData_.bodyframe_linear_velocity[1] = state_[7];
+        filterData_.bodyframe_linear_velocity[2] = state_[8];
+        filterData_.bodyframe_angular_velocity[0] = state_[9];
+        filterData_.bodyframe_angular_velocity[1] = state_[10];
+        filterData_.bodyframe_angular_velocity[2] = state_[11];
+        filterData_.inertialframe_water_current[0] = state_[12];
+        filterData_.inertialframe_water_current[1] = state_[13];
+        filterData_.gyro_bias[0] = state_[14];
+        filterData_.gyro_bias[1] = state_[15];
+        filterData_.gyro_bias[2] = state_[16];
+        filterData_.n_p = state_[17];
+        filterData_.n_s = state_[18];
+
+        std::vector<double> P;
+        for (unsigned int i = 0; i < extendedKalmanFilter_->PropagationError().rows(); i++) {
+            P.push_back(extendedKalmanFilter_->PropagationError().at(i, i));
+        }
+
+        filterData_.covariance_estimation_diag = P;
        
     }
 
